@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.7 - 2026-11-29
 
 ### Changed
 
+- Skip rigid-body lookups for empty Bullet contact manifolds.
 - Speed up the VMD summary scan (`parse_vmd_summary` and the shared-context
   summary) by validating each bone and morph name once instead of decoding it
   for every key. Results, errors, and the C ABI are unchanged; a 300,000-key

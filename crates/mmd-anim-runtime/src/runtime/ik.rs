@@ -7,6 +7,25 @@ use crate::ik_primitive::{
 
 use super::{IkSolveOptions, RuntimeInstance};
 
+/// A bone refreshed between CCD link steps, with its link index when it is a
+/// link of the solver (the first matching link, as in the full refresh).
+type LinkStepBone = (crate::BoneIndex, Option<usize>);
+
+/// Bones refreshed between two CCD link steps of one solver.
+///
+/// The loop only reads the world matrices of the IK bone, the target, each
+/// link and each link's parent before the solver's final full refresh, so
+/// `first` holds those bones closed over their parents, in the full scope's
+/// evaluation order. After the first step has refreshed `first`, `later` keeps
+/// only the bones that can still change: links, their descendants and Append
+/// targets reached from them. Everything else in the full scope is recomputed
+/// from the final link rotations by the solver's final refresh.
+#[derive(Clone, Debug)]
+pub(super) struct IkLinkStepUpdateScope {
+    first: Box<[LinkStepBone]>,
+    later: Box<[LinkStepBone]>,
+}
+
 impl RuntimeInstance {
     pub(super) fn evaluation_layers(model: &crate::ModelArena) -> Vec<i32> {
         let mut layers = vec![0; model.bone_count()];
@@ -156,6 +175,7 @@ impl RuntimeInstance {
             // CcdIk rebuilds the target's local matrix, but reads its existing
             // world matrix for the first step. Refresh only after a link moves.
 
+            let mut link_step_done = false;
             let mut broke_early = false;
             let mut final_distance = {
                 let eff = translation(self.pose.world_matrices()[target_bone.as_usize()]);
@@ -261,11 +281,12 @@ impl RuntimeInstance {
                         &base_ik_rotations,
                         &ik_rotations,
                     );
-                    self.update_world_matrices_after_ik_link_change(
+                    self.update_world_matrices_after_ik_link_step(
                         ik_index,
-                        &links,
                         &chain_states,
+                        link_step_done,
                     );
+                    link_step_done = true;
                     self.ik_stats[ik_index].link_steps += 1;
                 }
 
@@ -345,6 +366,160 @@ impl RuntimeInstance {
         }
         #[cfg(test)]
         self.set_world_matrix_bone_update_category(previous_category);
+    }
+
+    /// The world refresh between two CCD link steps. See
+    /// [`IkLinkStepUpdateScope`] for why skipped bones are never observed
+    /// before [`Self::update_world_matrices_after_ik_link_change`] recomputes
+    /// them at the end of the solve.
+    fn update_world_matrices_after_ik_link_step(
+        &mut self,
+        ik_index: usize,
+        states: &[ChainLinkState],
+        after_first_step: bool,
+    ) {
+        #[cfg(test)]
+        if self.ik_link_step_uses_full_scope {
+            let links = self.model.ik_solvers()[ik_index].links.clone();
+            self.update_world_matrices_after_ik_link_change(ik_index, &links, states);
+            return;
+        }
+        if self.ik_link_step_update_scopes[ik_index].is_none() {
+            let scope = self.compute_ik_link_step_update_scope(ik_index);
+            self.ik_link_step_update_scopes[ik_index] = Some(scope);
+        }
+        // Take the cached scope so the loop can borrow `self` mutably.
+        let scope = self.ik_link_step_update_scopes[ik_index]
+            .take()
+            .expect("ik link-step update scope is computed lazily");
+        let target_bone = self.model.ik_solvers()[ik_index].target_bone;
+        #[cfg(test)]
+        let previous_category = self.world_matrix_bone_update_category;
+        #[cfg(test)]
+        self.set_world_matrix_bone_update_category(
+            super::WorldMatrixBoneUpdateCategory::IkLinkChange,
+        );
+        let bones = if after_first_step {
+            &scope.later
+        } else {
+            &scope.first
+        };
+        for &(bone, link_index) in bones.iter() {
+            self.update_append_transform_for_bone_except(bone, Some(target_bone));
+            let matrix = link_index.and_then(|i| states[i].rotation_matrix);
+            self.update_world_matrix_for_bone_with_rotation(bone, matrix);
+        }
+        #[cfg(test)]
+        self.set_world_matrix_bone_update_category(previous_category);
+        self.ik_link_step_update_scopes[ik_index] = Some(scope);
+    }
+
+    fn compute_ik_link_step_update_scope(&mut self, ik_index: usize) -> IkLinkStepUpdateScope {
+        if self.ik_link_change_update_bones[ik_index].is_none() {
+            self.ik_link_change_update_bones[ik_index] =
+                Some(self.compute_ik_link_change_update_bones(ik_index));
+        }
+        let full = self.ik_link_change_update_bones[ik_index]
+            .as_deref()
+            .expect("full link-change scope is computed first");
+        let model = &self.model;
+        let solver = &model.ik_solvers()[ik_index];
+        let bone_count = model.bone_count();
+        let link_index = |bone: crate::BoneIndex| solver.links.iter().position(|l| l.bone == bone);
+        let with_link_index = |bones: &mut dyn Iterator<Item = crate::BoneIndex>| {
+            bones
+                .map(|bone| (bone, link_index(bone)))
+                .collect::<Box<[_]>>()
+        };
+
+        // A cyclic Append graph makes `update_append_transform_for_bone_except`
+        // read the previously stored grant of the bone that closes the cycle,
+        // so the result depends on how often it ran. Keep the full refresh for
+        // any scope whose Append sources reach a cycle.
+        if full
+            .iter()
+            .any(|&bone| Self::append_source_chain_reaches_cycle(model, bone))
+        {
+            let all = with_link_index(&mut full.iter().copied());
+            return IkLinkStepUpdateScope {
+                first: all.clone(),
+                later: all,
+            };
+        }
+
+        // Bones the CCD loop reads, closed over parents: a world matrix
+        // composes the parent's transform. Append grants are not world
+        // matrices; each refresh recomputes them recursively from pose state.
+        let mut read = vec![false; bone_count];
+        let mut mark_with_ancestors = |bone: crate::BoneIndex| {
+            let mut current = Some(bone);
+            while let Some(bone) = current {
+                if std::mem::replace(&mut read[bone.as_usize()], true) {
+                    break;
+                }
+                current = model.parent_index(bone);
+            }
+        };
+        mark_with_ancestors(solver.ik_bone);
+        mark_with_ancestors(solver.target_bone);
+        for link in &solver.links {
+            mark_with_ancestors(link.bone);
+        }
+
+        // Bones whose inputs can change after the first link step: links,
+        // their descendants and Append targets of changed sources, to a fixed
+        // point (Append sources may follow their targets in evaluation order).
+        let mut changed = vec![false; bone_count];
+        for link in &solver.links {
+            changed[link.bone.as_usize()] = true;
+        }
+        loop {
+            let mut grew = false;
+            for &bone in model.eval_order() {
+                if changed[bone.as_usize()] {
+                    continue;
+                }
+                let via_parent = model
+                    .parent_index(bone)
+                    .is_some_and(|p| changed[p.as_usize()]);
+                let via_append = model
+                    .append_transform_index(bone)
+                    .is_some_and(|a| changed[model.append_transform(a).source_bone.as_usize()]);
+                if via_parent || via_append {
+                    changed[bone.as_usize()] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        IkLinkStepUpdateScope {
+            first: with_link_index(&mut full.iter().copied().filter(|b| read[b.as_usize()])),
+            later: with_link_index(
+                &mut full
+                    .iter()
+                    .copied()
+                    .filter(|b| read[b.as_usize()] && changed[b.as_usize()]),
+            ),
+        }
+    }
+
+    /// Whether following Append sources from `bone` revisits a bone. Each bone
+    /// has at most one Append, so the chain is a path that ends or loops.
+    fn append_source_chain_reaches_cycle(
+        model: &crate::ModelArena,
+        bone: crate::BoneIndex,
+    ) -> bool {
+        let mut current = bone;
+        for _ in 0..=model.bone_count() {
+            match model.append_transform_index(current) {
+                Some(index) => current = model.append_transform(index).source_bone,
+                None => return false,
+            }
+        }
+        true
     }
 
     fn compute_ik_link_change_update_bones(&self, ik_index: usize) -> Vec<crate::BoneIndex> {

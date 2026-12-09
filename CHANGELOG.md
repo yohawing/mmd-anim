@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Speed up CCD IK by refreshing, between link steps, only the world matrices
+  the solver reads next (the IK bone, the target, the links and their
+  ancestors), and after the first step only those a link can still move. Each
+  solve still ends with the full refresh, so evaluated poses are unchanged bit
+  for bit; rigs whose Append grants form a cycle keep the full refresh after
+  every step. Long-chain VMD bakes extract about 2x faster natively and about
+  3x faster in WASM.
+
 ## 0.5.7 - 2026-11-29
 
 ### Changed

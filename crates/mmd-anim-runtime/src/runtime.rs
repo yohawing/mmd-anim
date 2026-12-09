@@ -174,6 +174,11 @@ pub struct RuntimeInstance {
     morph_scratch: MorphScratch,
     ik_stats: Vec<IkSolverRuntimeStats>,
     ik_link_change_update_bones: Vec<Option<Vec<crate::BoneIndex>>>,
+    ik_link_step_update_scopes: Vec<Option<ik::IkLinkStepUpdateScope>>,
+    /// Test-only switch back to refreshing the full link-change scope after
+    /// every CCD link step, used to prove the narrowed step scope is exact.
+    #[cfg(test)]
+    ik_link_step_uses_full_scope: bool,
     #[cfg(test)]
     world_matrix_bone_update_count: usize,
     #[cfg(test)]
@@ -223,6 +228,7 @@ impl RuntimeInstance {
         let morph_scratch = MorphScratch::new(morph_count);
         let ik_stats = vec![IkSolverRuntimeStats::default(); model.ik_count()];
         let ik_link_change_update_bones = vec![None; model.ik_count()];
+        let ik_link_step_update_scopes = vec![None; model.ik_count()];
         Self {
             transform_matrices: vec![glam::Mat4::IDENTITY; model.bone_count()],
             host_rig: None,
@@ -239,6 +245,9 @@ impl RuntimeInstance {
             morph_scratch,
             ik_stats,
             ik_link_change_update_bones,
+            ik_link_step_update_scopes,
+            #[cfg(test)]
+            ik_link_step_uses_full_scope: false,
             #[cfg(test)]
             world_matrix_bone_update_count: 0,
             #[cfg(test)]

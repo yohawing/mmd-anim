@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.8 - 2026-12-09
 
 ### Changed
 
@@ -11,6 +11,11 @@
   for bit; rigs whose Append grants form a cycle keep the full refresh after
   every step. Long-chain VMD bakes extract about 2x faster natively and about
   3x faster in WASM.
+
+### Compatibility
+
+- Public Rust API, C ABI, and WASM layouts are unchanged. Evaluated poses are
+  unchanged. The minimum supported Rust version remains 1.87.
 
 ## 0.5.7 - 2026-11-29
 

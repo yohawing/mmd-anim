@@ -350,6 +350,7 @@ impl RuntimeInstance {
         self.set_world_matrix_bone_update_category(
             super::WorldMatrixBoneUpdateCategory::IkLinkChange,
         );
+        let memo_was_active = std::mem::replace(&mut self.evaluation_memo_active, true);
         for update_index in 0..update_bone_count {
             let bone = self.ik_link_change_update_bones[ik_index]
                 .as_ref()
@@ -364,6 +365,7 @@ impl RuntimeInstance {
                 .and_then(|i| states[i].rotation_matrix);
             self.update_world_matrix_for_bone_with_rotation(bone, matrix);
         }
+        self.evaluation_memo_active = memo_was_active;
         #[cfg(test)]
         self.set_world_matrix_bone_update_category(previous_category);
     }

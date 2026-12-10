@@ -4481,3 +4481,237 @@ fn ik_link_step_scope_matches_full_scope_with_cyclic_appends() {
         assert_ik_link_step_scope_matches_full_scope(seed, true);
     }
 }
+
+/// Snapshot of every evaluation output the memos can affect, as bit patterns.
+fn evaluation_output_bits(runtime: &RuntimeInstance) -> Vec<u32> {
+    let mut bits = Vec::new();
+    for matrices in [
+        runtime.world_matrices(),
+        runtime.skinning_matrices(),
+        &runtime.transform_matrices[..],
+    ] {
+        for matrix in matrices {
+            bits.extend(matrix.to_cols_array().map(f32::to_bits));
+        }
+    }
+    for bone in 0..runtime.model().bone_count() {
+        let bone = BoneIndex(bone as u32);
+        bits.extend(runtime.append_rotation(bone).to_array().map(f32::to_bits));
+        bits.extend(
+            runtime
+                .append_position_offset(bone)
+                .to_array()
+                .map(f32::to_bits),
+        );
+        bits.extend(
+            runtime
+                .pose()
+                .ik_rotation(bone)
+                .to_array()
+                .map(f32::to_bits),
+        );
+    }
+    for history in &runtime.ik_history {
+        match history {
+            Some(rotation) => {
+                bits.push(1);
+                bits.extend(rotation.to_array().map(f32::to_bits));
+            }
+            None => bits.push(0),
+        }
+    }
+    for (bone, world) in &runtime.ik_target_history {
+        bits.push(bone.0);
+        bits.extend(world.to_cols_array().map(f32::to_bits));
+    }
+    bits
+}
+
+/// Drives a memoized and a memo-disabled runtime through the same random
+/// sequence of pose edits and entry points and requires bit-identical outputs
+/// after every step. Returns the memoized runtime's hit/miss counts.
+fn assert_evaluation_memo_matches_recompute(
+    seed: u64,
+    allow_append_cycles: bool,
+) -> super::world::EvaluationMemoCounts {
+    let mut rng = ScopeTestRng(seed);
+    let model = Arc::new(build_ik_link_step_scope_model(
+        &mut rng,
+        allow_append_cycles,
+    ));
+    let bone_count = model.bone_count();
+    let ik_count = model.ik_count();
+    let mut memo = RuntimeInstance::new(Arc::clone(&model));
+    let mut plain = RuntimeInstance::new(Arc::clone(&model));
+    plain.evaluation_memo_disabled = true;
+    let driven: Vec<BoneIndex> = (0..bone_count)
+        .filter(|_| rng.chance(25))
+        .map(|bone| BoneIndex(bone as u32))
+        .collect();
+    let rig = crate::HostRigDefinition::new(Arc::clone(&model), &driven, &[])
+        .expect("a goal-free host rig accepts any driven bones");
+
+    let mut rotations: Vec<Quat> = (0..bone_count).map(|_| rng.rotation(1.2)).collect();
+    let mut offsets = vec![Vec3A::ZERO; bone_count];
+    let mut scales = vec![Vec3A::ONE; bone_count];
+    let random_offset = |rng: &mut ScopeTestRng| {
+        if rng.chance(30) {
+            rng.vec3a(0.5)
+        } else {
+            Vec3A::ZERO
+        }
+    };
+    let random_scale = |rng: &mut ScopeTestRng| {
+        if rng.chance(20) {
+            Vec3A::splat(1.0 + rng.unit() * 0.5)
+        } else {
+            Vec3A::ONE
+        }
+    };
+
+    for frame in 0..16 {
+        match rng.below(4) {
+            // Every bone changes.
+            0 => {
+                for bone in 0..bone_count {
+                    rotations[bone] = rng.rotation(1.2);
+                    offsets[bone] = random_offset(&mut rng);
+                    scales[bone] = random_scale(&mut rng);
+                }
+            }
+            // A few bones change.
+            1 => {
+                for _ in 0..1 + rng.below(3) {
+                    let bone = rng.below(bone_count);
+                    rotations[bone] = rng.rotation(1.2);
+                    if rng.chance(50) {
+                        offsets[bone] = random_offset(&mut rng);
+                    }
+                }
+            }
+            // Re-evaluate the same pose.
+            2 => {}
+            // Only scales or offsets change.
+            _ => {
+                let all = rng.chance(50);
+                for bone in 0..bone_count {
+                    if !all && !rng.chance(20) {
+                        continue;
+                    }
+                    if rng.chance(50) {
+                        scales[bone] = random_scale(&mut rng);
+                    } else {
+                        offsets[bone] = random_offset(&mut rng);
+                    }
+                }
+            }
+        }
+        let ik_enabled: Vec<bool> = (0..ik_count).map(|_| rng.chance(85)).collect();
+        let reset_history = rng.chance(10);
+        let entry = rng.below(6);
+        let physics: Vec<Option<glam::Mat4>> = (0..bone_count)
+            .map(|_| {
+                rng.chance(20).then(|| {
+                    glam::Mat4::from_rotation_translation(rng.rotation(1.5), rng.vec3a(2.0).into())
+                })
+            })
+            .collect();
+        let apply_physics = rng.chance(50);
+
+        for runtime in [&mut memo, &mut plain] {
+            for bone in 0..bone_count {
+                let id = BoneIndex(bone as u32);
+                runtime.pose_mut().set_local_rotation(id, rotations[bone]);
+                runtime
+                    .pose_mut()
+                    .set_local_position_offset(id, offsets[bone]);
+                runtime.pose_mut().set_local_scale(id, scales[bone]);
+            }
+            for (ik_index, &enabled) in ik_enabled.iter().enumerate() {
+                runtime.pose_mut().set_ik_enabled(ik_index, enabled);
+            }
+            if reset_history {
+                runtime.reset_ik_history();
+            }
+            match entry {
+                0 => runtime.evaluate_current_pose(),
+                1 => runtime.evaluate_current_pose_without_ik(),
+                2 => {
+                    runtime.evaluate_current_pose_before_physics();
+                    if apply_physics {
+                        runtime.apply_physics_world_matrices(&physics);
+                    }
+                    runtime.evaluate_current_pose_after_physics();
+                }
+                3 => runtime.evaluate_current_pose_before_physics(),
+                4 => runtime.evaluate_current_pose_after_physics(),
+                _ => {
+                    // Host-rig frame: IK is disabled because the rig has no goals.
+                    let ik_disabled = vec![0; ik_count];
+                    let input = crate::HostPoseView {
+                        local_position_offsets: &offsets,
+                        local_rotations: &rotations,
+                        local_scales: &scales,
+                        morph_weights: &[],
+                        ik_enabled: &ik_disabled,
+                    };
+                    let options = IkSolveOptions::default();
+                    let mut evaluation = runtime
+                        .begin_host_rig_evaluation(&rig, &input, options)
+                        .expect("host rig input is valid");
+                    evaluation.evaluate_before_physics_with_ik_options(options);
+                    if apply_physics {
+                        evaluation
+                            .runtime_mut()
+                            .apply_physics_world_matrices(&physics);
+                    }
+                    evaluation.evaluate_after_physics_with_ik_options(options);
+                }
+            }
+        }
+        assert_eq!(
+            evaluation_output_bits(&memo),
+            evaluation_output_bits(&plain),
+            "seed {seed} frame {frame} entry {entry}: memoized evaluation diverged"
+        );
+    }
+    assert_eq!(
+        plain.evaluation_memo_counts(),
+        super::world::EvaluationMemoCounts::default(),
+        "seed {seed}: disabled memo was consulted"
+    );
+    memo.evaluation_memo_counts()
+}
+
+fn assert_evaluation_memo_seeds(seeds: impl Iterator<Item = u64>, allow_append_cycles: bool) {
+    let mut total = super::world::EvaluationMemoCounts::default();
+    for seed in seeds {
+        let counts = assert_evaluation_memo_matches_recompute(seed, allow_append_cycles);
+        total.world_hits += counts.world_hits;
+        total.world_misses += counts.world_misses;
+        total.append_hits += counts.append_hits;
+        total.append_misses += counts.append_misses;
+    }
+    println!("evaluation memo counts (cycles={allow_append_cycles}): {total:?}");
+    // The memo only runs in IK final refreshes, and the small random rigs
+    // change most of their poses, so hits are a minority. Thousands of hits
+    // still prove the compared runs exercised cached outputs.
+    assert!(total.world_hits > 2_000, "world memo rarely hit: {total:?}");
+    assert!(
+        total.append_hits > 2_000,
+        "append memo rarely hit: {total:?}"
+    );
+}
+
+#[test]
+fn evaluation_memo_matches_recompute_bit_for_bit() {
+    assert_evaluation_memo_seeds(0..300, false);
+}
+
+#[test]
+fn evaluation_memo_matches_recompute_with_cyclic_appends() {
+    // Seed 1138 drives the retained IK history to a non-normalized quaternion
+    // on frame 15 with the memo enabled or disabled, which `debug-glam-assert`
+    // rejects in `solve_ik_solver`; that pre-existing CCD issue is unrelated.
+    assert_evaluation_memo_seeds((1000..1300).filter(|&seed| seed != 1138), true);
+}

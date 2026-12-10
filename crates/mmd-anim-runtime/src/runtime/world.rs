@@ -1,7 +1,7 @@
-use glam::Mat4;
+use glam::{Mat4, Quat, Vec3A};
 
 use crate::{
-    append_primitive::{AppendPrimitiveInput, solve_append_transform},
+    append_primitive::{AppendPrimitiveInput, AppendPrimitiveOutput, solve_append_transform},
     ik_primitive::constrain_rotation_to_axis,
 };
 
@@ -10,7 +10,113 @@ use super::WorldMatrixBoneUpdateCategory;
 
 use super::RuntimeInstance;
 
+/// Bit patterns of the inputs of one bone's world update that vary per
+/// evaluation: effective local rotation (4), offset (3), scale (3) and the
+/// parent's rest-relative transform (16, zero for a root bone).
+type WorldMemoKey = [u32; 26];
+
+/// Bit patterns of a solved append transform's source rotation (4) and source
+/// position offset (3).
+type AppendMemoKey = [u32; 7];
+
+/// Pure cache of one bone's last world update.
+///
+/// Everything else the update reads (rest position, inverse bind, append and
+/// fixed-axis configuration, parent index) is a constant of the instance's
+/// immutable `Arc<ModelArena>`. A hit writes the cached outputs exactly where
+/// the computation writes them, so outputs overwritten elsewhere (host rig,
+/// IK target history, physics writeback) never need invalidation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WorldMemoEntry {
+    key: WorldMemoKey,
+    skin: Mat4,
+    world: Mat4,
+    skinning: Mat4,
+}
+
+/// Pure cache of one append transform's last solve. Ratio and affect flags are
+/// constants of the append definition.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AppendMemoEntry {
+    key: AppendMemoKey,
+    output: AppendPrimitiveOutput,
+}
+
+fn world_memo_key(
+    local_rotation: Quat,
+    offset: Vec3A,
+    local_scale: Vec3A,
+    parent: Option<&Mat4>,
+) -> WorldMemoKey {
+    let mut key = [0; 26];
+    for (slot, value) in key.iter_mut().zip(
+        local_rotation
+            .to_array()
+            .into_iter()
+            .chain(offset.to_array())
+            .chain(local_scale.to_array()),
+    ) {
+        *slot = value.to_bits();
+    }
+    if let Some(parent) = parent {
+        for (slot, value) in key[10..].iter_mut().zip(parent.to_cols_array()) {
+            *slot = value.to_bits();
+        }
+    }
+    key
+}
+
+fn append_memo_key(source_rotation: Quat, source_position_offset: Vec3A) -> AppendMemoKey {
+    let mut key = [0; 7];
+    for (slot, value) in key.iter_mut().zip(
+        source_rotation
+            .to_array()
+            .into_iter()
+            .chain(source_position_offset.to_array()),
+    ) {
+        *slot = value.to_bits();
+    }
+    key
+}
+
 impl RuntimeInstance {
+    #[inline]
+    fn evaluation_memo_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.evaluation_memo_disabled {
+            return false;
+        }
+        self.evaluation_memo_active
+    }
+
+    fn solve_append_transform_memoized(
+        &mut self,
+        append_index: usize,
+        input: AppendPrimitiveInput,
+    ) -> AppendPrimitiveOutput {
+        if !self.evaluation_memo_enabled() {
+            return solve_append_transform(input);
+        }
+        let key = append_memo_key(input.source_rotation, input.source_position_offset);
+        if let Some(entry) = &self.append_memo[append_index] {
+            if entry.key == key {
+                let output = entry.output;
+                #[cfg(test)]
+                {
+                    self.append_memo_hit_count += 1;
+                }
+                return output;
+            }
+        }
+        let output = solve_append_transform(input);
+        self.append_memo[append_index] = Some(AppendMemoEntry { key, output });
+        #[cfg(test)]
+        {
+            self.append_memo_miss_count += 1;
+        }
+        output
+    }
+
     pub(super) fn update_world_matrices(&mut self) {
         self.update_world_matrices_from_eval_order_position(0);
     }
@@ -107,8 +213,13 @@ impl RuntimeInstance {
         bone: crate::BoneIndex,
         preserved: Option<crate::BoneIndex>,
     ) {
-        let mut visiting = Vec::new();
+        if self.model.append_transform_index(bone).is_none() {
+            return;
+        }
+        let mut visiting = std::mem::take(&mut self.append_visiting);
+        visiting.clear();
         self.update_append_transform_for_bone_inner(bone, &mut visiting, preserved);
+        self.append_visiting = visiting;
     }
 
     fn update_append_transform_for_bone_inner(
@@ -152,13 +263,16 @@ impl RuntimeInstance {
         } else {
             self.pose.local_position_offset(source_bone)
         };
-        let append_output = solve_append_transform(AppendPrimitiveInput {
-            source_position_offset,
-            source_rotation,
-            ratio,
-            affect_rotation,
-            affect_translation,
-        });
+        let append_output = self.solve_append_transform_memoized(
+            append_index,
+            AppendPrimitiveInput {
+                source_position_offset,
+                source_rotation,
+                ratio,
+                affect_rotation,
+                affect_translation,
+            },
+        );
         self.pose.set_append_rotation(bone, append_output.rotation);
         self.pose
             .set_append_position_offset(bone, append_output.position_offset);
@@ -230,6 +344,32 @@ impl RuntimeInstance {
                 offset += self.pose.append_position_offset(bone);
             }
         }
+        // An explicit IK link rotation matrix bypasses `local_rotation`, so only
+        // the quaternion path is keyed.
+        let memo_key = (rotation_matrix.is_none() && self.evaluation_memo_enabled()).then(|| {
+            world_memo_key(
+                local_rotation,
+                offset,
+                local_scale,
+                self.model
+                    .parent_index(bone)
+                    .map(|parent| &self.transform_matrices[parent.as_usize()]),
+            )
+        });
+        if let Some(key) = &memo_key {
+            if let Some(entry) = self.world_memo[bone.as_usize()] {
+                if entry.key == *key {
+                    #[cfg(test)]
+                    {
+                        self.world_memo_hit_count += 1;
+                    }
+                    self.transform_matrices[bone.as_usize()] = entry.skin;
+                    self.pose.set_world_matrix(bone, entry.world);
+                    self.pose.set_skinning_matrix(bone, entry.skinning);
+                    return;
+                }
+            }
+        }
         let local_delta = Mat4::from_translation(rest)
             * (Mat4::from_translation(offset.into())
                 * ((rotation_matrix
@@ -242,8 +382,20 @@ impl RuntimeInstance {
         let world = skin * Mat4::from_translation(rest);
         self.transform_matrices[bone.as_usize()] = skin;
         self.pose.set_world_matrix(bone, world);
-        self.pose
-            .set_skinning_matrix(bone, world * self.model.inverse_bind_matrix(bone));
+        let skinning = world * self.model.inverse_bind_matrix(bone);
+        self.pose.set_skinning_matrix(bone, skinning);
+        if let Some(key) = memo_key {
+            self.world_memo[bone.as_usize()] = Some(WorldMemoEntry {
+                key,
+                skin,
+                world,
+                skinning,
+            });
+            #[cfg(test)]
+            {
+                self.world_memo_miss_count += 1;
+            }
+        }
     }
 
     pub(super) fn expand_update_start_for_append_dependencies(
@@ -325,8 +477,27 @@ impl RuntimeInstance {
         self.world_matrix_bone_update_other_count
     }
 
+    #[cfg(test)]
+    pub(super) fn evaluation_memo_counts(&self) -> EvaluationMemoCounts {
+        EvaluationMemoCounts {
+            world_hits: self.world_memo_hit_count,
+            world_misses: self.world_memo_miss_count,
+            append_hits: self.append_memo_hit_count,
+            append_misses: self.append_memo_miss_count,
+        }
+    }
+
     #[inline]
     pub fn skinning_matrices(&self) -> &[Mat4] {
         self.pose.skinning_matrices()
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EvaluationMemoCounts {
+    pub world_hits: usize,
+    pub world_misses: usize,
+    pub append_hits: usize,
+    pub append_misses: usize,
 }

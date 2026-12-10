@@ -107,8 +107,13 @@ impl RuntimeInstance {
         bone: crate::BoneIndex,
         preserved: Option<crate::BoneIndex>,
     ) {
-        let mut visiting = Vec::new();
+        if self.model.append_transform_index(bone).is_none() {
+            return;
+        }
+        let mut visiting = std::mem::take(&mut self.append_visiting);
+        visiting.clear();
         self.update_append_transform_for_bone_inner(bone, &mut visiting, preserved);
+        self.append_visiting = visiting;
     }
 
     fn update_append_transform_for_bone_inner(

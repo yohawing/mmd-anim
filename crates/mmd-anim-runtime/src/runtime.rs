@@ -175,6 +175,9 @@ pub struct RuntimeInstance {
     ik_stats: Vec<IkSolverRuntimeStats>,
     ik_link_change_update_bones: Vec<Option<Vec<crate::BoneIndex>>>,
     ik_link_step_update_scopes: Vec<Option<ik::IkLinkStepUpdateScope>>,
+    /// Reused cycle guard for recursive append updates, kept here so the
+    /// per-bone append refresh does not allocate.
+    append_visiting: Vec<crate::BoneIndex>,
     /// Test-only switch back to refreshing the full link-change scope after
     /// every CCD link step, used to prove the narrowed step scope is exact.
     #[cfg(test)]
@@ -246,6 +249,7 @@ impl RuntimeInstance {
             ik_stats,
             ik_link_change_update_bones,
             ik_link_step_update_scopes,
+            append_visiting: Vec::new(),
             #[cfg(test)]
             ik_link_step_uses_full_scope: false,
             #[cfg(test)]

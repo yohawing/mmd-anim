@@ -1,21 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Changed
-
-- Speed up IK-heavy rigs by reusing work in each IK solver's final refresh.
-  Append and world matrix updates are cached per bone and reused when their
-  inputs are bit-identical, and Append refreshes no longer allocate. Evaluated
-  poses are unchanged bit for bit. A rig with 37 IK solvers evaluates about
-  1.9x faster natively; typical rigs with only leg IK gain about 5-20%.
-
-### Compatibility
-
-- Public Rust API, C ABI, and WASM layouts are unchanged. Evaluated poses are
-  unchanged. The minimum supported Rust version remains 1.87.
-
-## 0.5.8 - 2026-12-09
+## 0.5.8 - 2026-12-10
 
 ### Changed
 
@@ -26,6 +11,11 @@
   for bit; rigs whose Append grants form a cycle keep the full refresh after
   every step. Long-chain VMD bakes extract about 2x faster natively and about
   3x faster in WASM.
+- Speed up IK-heavy rigs by reusing work in each IK solver's final refresh.
+  Append and world matrix updates are cached per bone and reused when their
+  inputs are bit-identical, and Append refreshes no longer allocate. Evaluated
+  poses are unchanged bit for bit. A rig with 37 IK solvers evaluates about
+  1.9x faster natively; typical rigs with only leg IK gain about 5-20%.
 
 ### Compatibility
 

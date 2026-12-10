@@ -174,6 +174,37 @@ pub struct RuntimeInstance {
     morph_scratch: MorphScratch,
     ik_stats: Vec<IkSolverRuntimeStats>,
     ik_link_change_update_bones: Vec<Option<Vec<crate::BoneIndex>>>,
+    ik_link_step_update_scopes: Vec<Option<ik::IkLinkStepUpdateScope>>,
+    /// Reused cycle guard for recursive append updates, kept here so the
+    /// per-bone append refresh does not allocate.
+    append_visiting: Vec<crate::BoneIndex>,
+    /// Pure per-bone cache of the last world update, keyed by the bit patterns
+    /// of its effective local channels and parent transform. See
+    /// `world::WorldMemoEntry`.
+    world_memo: Vec<Option<world::WorldMemoEntry>>,
+    /// Pure per-append cache of the last solved append transform, indexed by
+    /// append index. See `world::AppendMemoEntry`.
+    append_memo: Vec<Option<world::AppendMemoEntry>>,
+    /// Set only while an IK solver's final link-change refresh runs. That
+    /// refresh revisits hundreds of bones per solver whose inputs rarely
+    /// changed; elsewhere most memo lookups miss and only add overhead.
+    evaluation_memo_active: bool,
+    /// Test-only switch that bypasses both evaluation memos, used to prove the
+    /// memoized evaluation is bit-identical to recomputing every bone.
+    #[cfg(test)]
+    evaluation_memo_disabled: bool,
+    #[cfg(test)]
+    world_memo_hit_count: usize,
+    #[cfg(test)]
+    world_memo_miss_count: usize,
+    #[cfg(test)]
+    append_memo_hit_count: usize,
+    #[cfg(test)]
+    append_memo_miss_count: usize,
+    /// Test-only switch back to refreshing the full link-change scope after
+    /// every CCD link step, used to prove the narrowed step scope is exact.
+    #[cfg(test)]
+    ik_link_step_uses_full_scope: bool,
     #[cfg(test)]
     world_matrix_bone_update_count: usize,
     #[cfg(test)]
@@ -223,6 +254,9 @@ impl RuntimeInstance {
         let morph_scratch = MorphScratch::new(morph_count);
         let ik_stats = vec![IkSolverRuntimeStats::default(); model.ik_count()];
         let ik_link_change_update_bones = vec![None; model.ik_count()];
+        let ik_link_step_update_scopes = vec![None; model.ik_count()];
+        let world_memo = vec![None; model.bone_count()];
+        let append_memo = vec![None; model.append_transforms().len()];
         Self {
             transform_matrices: vec![glam::Mat4::IDENTITY; model.bone_count()],
             host_rig: None,
@@ -239,6 +273,23 @@ impl RuntimeInstance {
             morph_scratch,
             ik_stats,
             ik_link_change_update_bones,
+            ik_link_step_update_scopes,
+            append_visiting: Vec::new(),
+            world_memo,
+            append_memo,
+            evaluation_memo_active: false,
+            #[cfg(test)]
+            evaluation_memo_disabled: false,
+            #[cfg(test)]
+            world_memo_hit_count: 0,
+            #[cfg(test)]
+            world_memo_miss_count: 0,
+            #[cfg(test)]
+            append_memo_hit_count: 0,
+            #[cfg(test)]
+            append_memo_miss_count: 0,
+            #[cfg(test)]
+            ik_link_step_uses_full_scope: false,
             #[cfg(test)]
             world_matrix_bone_update_count: 0,
             #[cfg(test)]

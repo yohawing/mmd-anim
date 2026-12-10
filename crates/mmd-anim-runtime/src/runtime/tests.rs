@@ -1476,7 +1476,10 @@ fn categorized_world_matrix_bone_update_counts_decide_ik_scope_for_broad_link_ch
     assert_eq!(snapshot.trailing_bookend, 0);
     assert_eq!(snapshot.phase_loop, bone_count);
     assert_eq!(snapshot.bookend(), bone_count);
-    assert_eq!(snapshot.ik_link_change, 234);
+    // Link steps refresh only the bones the CCD loop reads, and after the first
+    // step only those a link can still change; each solve ends with one full
+    // scope refresh. The full scope after every step was 234.
+    assert_eq!(snapshot.ik_link_change, 218);
     assert!(
         snapshot.ik_link_change > snapshot.bookend(),
         "long-chain IK should dominate leading bookend updates: snapshot={snapshot:?}"
@@ -4243,4 +4246,472 @@ fn host_rig_preserves_append_ik_history_and_reset_matches_fresh_sample() {
     host.reset_ik_history();
     host.evaluate_host_rig_pose(&rig, &input, options).unwrap();
     assert_eq!(host.world_matrices(), first.unwrap());
+}
+
+/// Small deterministic generator for the IK link-step scope differential test.
+struct ScopeTestRng(u64);
+
+impl ScopeTestRng {
+    fn next_u32(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 32) as u32
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        self.next_u32() as usize % n
+    }
+
+    fn chance(&mut self, percent: u32) -> bool {
+        self.next_u32() % 100 < percent
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0
+    }
+
+    fn vec3a(&mut self, scale: f32) -> Vec3A {
+        Vec3A::new(self.unit(), self.unit(), self.unit()) * scale
+    }
+
+    fn rotation(&mut self, max_angle: f32) -> Quat {
+        let axis = self.vec3a(1.0).normalize_or(Vec3A::Y);
+        Quat::from_axis_angle(axis.into(), self.unit() * max_angle)
+    }
+}
+
+/// Random rig with shared links, IK chains whose links or ancestors drive
+/// Append grants (chained, local, translation, and optionally cyclic), deform
+/// layers and after-physics bones.
+fn build_ik_link_step_scope_model(rng: &mut ScopeTestRng, allow_append_cycles: bool) -> ModelArena {
+    let bone_count = 10 + rng.below(16);
+    let mut bones = Vec::with_capacity(bone_count);
+    for index in 0..bone_count {
+        let parent = (index > 0 && rng.chance(85)).then(|| BoneIndex(rng.below(index) as u32));
+        let mut bone = BoneInit::new(parent, rng.vec3a(1.0));
+        bone.transform_order = rng.below(3) as i32;
+        bone.transform_after_physics = rng.chance(15);
+        if rng.chance(5) {
+            bone.fixed_axis = Some(rng.vec3a(1.0));
+        }
+        bones.push(bone);
+    }
+
+    let mut appends = Vec::new();
+    for target in 0..bone_count {
+        if !rng.chance(35) {
+            continue;
+        }
+        let source = rng.below(bone_count);
+        if source == target {
+            continue;
+        }
+        let mut append = AppendTransformInit::new(
+            BoneIndex(target as u32),
+            BoneIndex(source as u32),
+            rng.unit(),
+        );
+        if rng.chance(80) {
+            append = append.with_rotation();
+        }
+        if rng.chance(40) {
+            append = append.with_translation();
+        }
+        if rng.chance(15) {
+            append = append.with_local();
+        }
+        appends.push(append);
+    }
+    if !allow_append_cycles {
+        // Drop grants until no Append source chain loops.
+        loop {
+            let cyclic = appends.iter().position(|start| {
+                let mut current = start.source_bone;
+                for _ in 0..=bone_count {
+                    match appends.iter().find(|a| a.target_bone == current) {
+                        Some(a) if a.target_bone == start.target_bone => return true,
+                        Some(a) => current = a.source_bone,
+                        None => return false,
+                    }
+                }
+                false
+            });
+            match cyclic {
+                Some(index) => {
+                    appends.remove(index);
+                }
+                None => break,
+            }
+        }
+    }
+
+    let mut solvers = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let target = BoneIndex(rng.below(bone_count) as u32);
+        let max_links = 1 + rng.below(4);
+        let mut links = Vec::new();
+        let mut current = bones[target.as_usize()].parent;
+        while let Some(bone) = current {
+            if links.len() == max_links {
+                break;
+            }
+            let mut link = IkLinkInit::new(bone);
+            if rng.chance(25) {
+                link = link.with_angle_limit(IkAngleLimit::new(
+                    Vec3A::new(-1.5, 0.0, 0.0),
+                    Vec3A::new(-0.1, 0.0, 0.0),
+                ));
+            }
+            links.push(link);
+            current = bones[bone.as_usize()].parent;
+        }
+        if links.is_empty() {
+            continue;
+        }
+        let ik_bone = BoneIndex(rng.below(bone_count) as u32);
+        if ik_bone == target || links.iter().any(|l| l.bone == ik_bone) {
+            continue;
+        }
+        solvers.push(IkSolverInit {
+            ik_bone,
+            target_bone: target,
+            links,
+            iteration_count: 2 + rng.below(8) as u32,
+            limit_angle: 0.2 + rng.unit().abs(),
+        });
+    }
+
+    ModelArena::new_full(bones, solvers, appends).expect("generated model is valid")
+}
+
+fn assert_ik_link_step_scope_matches_full_scope(seed: u64, allow_append_cycles: bool) -> bool {
+    let mut rng = ScopeTestRng(seed);
+    let model = Arc::new(build_ik_link_step_scope_model(
+        &mut rng,
+        allow_append_cycles,
+    ));
+    let mut narrowed = RuntimeInstance::new(Arc::clone(&model));
+    let mut full = RuntimeInstance::new(Arc::clone(&model));
+    full.ik_link_step_uses_full_scope = true;
+    let mut skipped_updates = false;
+
+    for frame in 0..6 {
+        for bone in 0..model.bone_count() {
+            let bone = BoneIndex(bone as u32);
+            let rotation = rng.rotation(1.2);
+            let offset = if rng.chance(30) {
+                rng.vec3a(0.5)
+            } else {
+                Vec3A::ZERO
+            };
+            for runtime in [&mut narrowed, &mut full] {
+                runtime.pose_mut().set_local_rotation(bone, rotation);
+                runtime.pose_mut().set_local_position_offset(bone, offset);
+            }
+        }
+        narrowed.reset_world_matrix_bone_update_count();
+        full.reset_world_matrix_bone_update_count();
+        match frame % 3 {
+            0 => {
+                narrowed.evaluate_current_pose();
+                full.evaluate_current_pose();
+            }
+            1 => {
+                narrowed.evaluate_current_pose_before_physics();
+                full.evaluate_current_pose_before_physics();
+            }
+            _ => {
+                narrowed.evaluate_current_pose_after_physics();
+                full.evaluate_current_pose_after_physics();
+            }
+        }
+        skipped_updates |= narrowed.world_matrix_bone_update_ik_link_change_count()
+            < full.world_matrix_bone_update_ik_link_change_count();
+
+        for bone in 0..model.bone_count() {
+            let a = narrowed.world_matrices()[bone]
+                .to_cols_array()
+                .map(f32::to_bits);
+            let b = full.world_matrices()[bone]
+                .to_cols_array()
+                .map(f32::to_bits);
+            assert_eq!(
+                a, b,
+                "seed {seed} frame {frame}: world matrix of bone {bone}"
+            );
+            let id = BoneIndex(bone as u32);
+            assert_eq!(
+                narrowed.append_rotation(id).to_array().map(f32::to_bits),
+                full.append_rotation(id).to_array().map(f32::to_bits),
+                "seed {seed} frame {frame}: append rotation of bone {bone}"
+            );
+            assert_eq!(
+                narrowed.pose().ik_rotation(id).to_array().map(f32::to_bits),
+                full.pose().ik_rotation(id).to_array().map(f32::to_bits),
+                "seed {seed} frame {frame}: ik rotation of bone {bone}"
+            );
+        }
+        assert_eq!(
+            narrowed.ik_history, full.ik_history,
+            "seed {seed} frame {frame}: retained IK history"
+        );
+    }
+    skipped_updates
+}
+
+#[test]
+fn ik_link_step_scope_matches_full_scope_bit_for_bit() {
+    let mut skipped = 0;
+    // Seed 356 drives `solve_link_step` to a NaN rotation on both paths, which
+    // `debug-glam-assert` rejects; that pre-existing CCD issue is unrelated.
+    for seed in (0..400).filter(|&seed| seed != 356) {
+        skipped += usize::from(assert_ik_link_step_scope_matches_full_scope(seed, false));
+    }
+    assert!(
+        skipped > 100,
+        "narrowed scope rarely skipped updates: {skipped}"
+    );
+}
+
+#[test]
+fn ik_link_step_scope_matches_full_scope_with_cyclic_appends() {
+    for seed in 1000..1400 {
+        assert_ik_link_step_scope_matches_full_scope(seed, true);
+    }
+}
+
+/// Snapshot of every evaluation output the memos can affect, as bit patterns.
+fn evaluation_output_bits(runtime: &RuntimeInstance) -> Vec<u32> {
+    let mut bits = Vec::new();
+    for matrices in [
+        runtime.world_matrices(),
+        runtime.skinning_matrices(),
+        &runtime.transform_matrices[..],
+    ] {
+        for matrix in matrices {
+            bits.extend(matrix.to_cols_array().map(f32::to_bits));
+        }
+    }
+    for bone in 0..runtime.model().bone_count() {
+        let bone = BoneIndex(bone as u32);
+        bits.extend(runtime.append_rotation(bone).to_array().map(f32::to_bits));
+        bits.extend(
+            runtime
+                .append_position_offset(bone)
+                .to_array()
+                .map(f32::to_bits),
+        );
+        bits.extend(
+            runtime
+                .pose()
+                .ik_rotation(bone)
+                .to_array()
+                .map(f32::to_bits),
+        );
+    }
+    for history in &runtime.ik_history {
+        match history {
+            Some(rotation) => {
+                bits.push(1);
+                bits.extend(rotation.to_array().map(f32::to_bits));
+            }
+            None => bits.push(0),
+        }
+    }
+    for (bone, world) in &runtime.ik_target_history {
+        bits.push(bone.0);
+        bits.extend(world.to_cols_array().map(f32::to_bits));
+    }
+    bits
+}
+
+/// Drives a memoized and a memo-disabled runtime through the same random
+/// sequence of pose edits and entry points and requires bit-identical outputs
+/// after every step. Returns the memoized runtime's hit/miss counts.
+fn assert_evaluation_memo_matches_recompute(
+    seed: u64,
+    allow_append_cycles: bool,
+) -> super::world::EvaluationMemoCounts {
+    let mut rng = ScopeTestRng(seed);
+    let model = Arc::new(build_ik_link_step_scope_model(
+        &mut rng,
+        allow_append_cycles,
+    ));
+    let bone_count = model.bone_count();
+    let ik_count = model.ik_count();
+    let mut memo = RuntimeInstance::new(Arc::clone(&model));
+    let mut plain = RuntimeInstance::new(Arc::clone(&model));
+    plain.evaluation_memo_disabled = true;
+    let driven: Vec<BoneIndex> = (0..bone_count)
+        .filter(|_| rng.chance(25))
+        .map(|bone| BoneIndex(bone as u32))
+        .collect();
+    let rig = crate::HostRigDefinition::new(Arc::clone(&model), &driven, &[])
+        .expect("a goal-free host rig accepts any driven bones");
+
+    let mut rotations: Vec<Quat> = (0..bone_count).map(|_| rng.rotation(1.2)).collect();
+    let mut offsets = vec![Vec3A::ZERO; bone_count];
+    let mut scales = vec![Vec3A::ONE; bone_count];
+    let random_offset = |rng: &mut ScopeTestRng| {
+        if rng.chance(30) {
+            rng.vec3a(0.5)
+        } else {
+            Vec3A::ZERO
+        }
+    };
+    let random_scale = |rng: &mut ScopeTestRng| {
+        if rng.chance(20) {
+            Vec3A::splat(1.0 + rng.unit() * 0.5)
+        } else {
+            Vec3A::ONE
+        }
+    };
+
+    for frame in 0..16 {
+        match rng.below(4) {
+            // Every bone changes.
+            0 => {
+                for bone in 0..bone_count {
+                    rotations[bone] = rng.rotation(1.2);
+                    offsets[bone] = random_offset(&mut rng);
+                    scales[bone] = random_scale(&mut rng);
+                }
+            }
+            // A few bones change.
+            1 => {
+                for _ in 0..1 + rng.below(3) {
+                    let bone = rng.below(bone_count);
+                    rotations[bone] = rng.rotation(1.2);
+                    if rng.chance(50) {
+                        offsets[bone] = random_offset(&mut rng);
+                    }
+                }
+            }
+            // Re-evaluate the same pose.
+            2 => {}
+            // Only scales or offsets change.
+            _ => {
+                let all = rng.chance(50);
+                for bone in 0..bone_count {
+                    if !all && !rng.chance(20) {
+                        continue;
+                    }
+                    if rng.chance(50) {
+                        scales[bone] = random_scale(&mut rng);
+                    } else {
+                        offsets[bone] = random_offset(&mut rng);
+                    }
+                }
+            }
+        }
+        let ik_enabled: Vec<bool> = (0..ik_count).map(|_| rng.chance(85)).collect();
+        let reset_history = rng.chance(10);
+        let entry = rng.below(6);
+        let physics: Vec<Option<glam::Mat4>> = (0..bone_count)
+            .map(|_| {
+                rng.chance(20).then(|| {
+                    glam::Mat4::from_rotation_translation(rng.rotation(1.5), rng.vec3a(2.0).into())
+                })
+            })
+            .collect();
+        let apply_physics = rng.chance(50);
+
+        for runtime in [&mut memo, &mut plain] {
+            for bone in 0..bone_count {
+                let id = BoneIndex(bone as u32);
+                runtime.pose_mut().set_local_rotation(id, rotations[bone]);
+                runtime
+                    .pose_mut()
+                    .set_local_position_offset(id, offsets[bone]);
+                runtime.pose_mut().set_local_scale(id, scales[bone]);
+            }
+            for (ik_index, &enabled) in ik_enabled.iter().enumerate() {
+                runtime.pose_mut().set_ik_enabled(ik_index, enabled);
+            }
+            if reset_history {
+                runtime.reset_ik_history();
+            }
+            match entry {
+                0 => runtime.evaluate_current_pose(),
+                1 => runtime.evaluate_current_pose_without_ik(),
+                2 => {
+                    runtime.evaluate_current_pose_before_physics();
+                    if apply_physics {
+                        runtime.apply_physics_world_matrices(&physics);
+                    }
+                    runtime.evaluate_current_pose_after_physics();
+                }
+                3 => runtime.evaluate_current_pose_before_physics(),
+                4 => runtime.evaluate_current_pose_after_physics(),
+                _ => {
+                    // Host-rig frame: IK is disabled because the rig has no goals.
+                    let ik_disabled = vec![0; ik_count];
+                    let input = crate::HostPoseView {
+                        local_position_offsets: &offsets,
+                        local_rotations: &rotations,
+                        local_scales: &scales,
+                        morph_weights: &[],
+                        ik_enabled: &ik_disabled,
+                    };
+                    let options = IkSolveOptions::default();
+                    let mut evaluation = runtime
+                        .begin_host_rig_evaluation(&rig, &input, options)
+                        .expect("host rig input is valid");
+                    evaluation.evaluate_before_physics_with_ik_options(options);
+                    if apply_physics {
+                        evaluation
+                            .runtime_mut()
+                            .apply_physics_world_matrices(&physics);
+                    }
+                    evaluation.evaluate_after_physics_with_ik_options(options);
+                }
+            }
+        }
+        assert_eq!(
+            evaluation_output_bits(&memo),
+            evaluation_output_bits(&plain),
+            "seed {seed} frame {frame} entry {entry}: memoized evaluation diverged"
+        );
+    }
+    assert_eq!(
+        plain.evaluation_memo_counts(),
+        super::world::EvaluationMemoCounts::default(),
+        "seed {seed}: disabled memo was consulted"
+    );
+    memo.evaluation_memo_counts()
+}
+
+fn assert_evaluation_memo_seeds(seeds: impl Iterator<Item = u64>, allow_append_cycles: bool) {
+    let mut total = super::world::EvaluationMemoCounts::default();
+    for seed in seeds {
+        let counts = assert_evaluation_memo_matches_recompute(seed, allow_append_cycles);
+        total.world_hits += counts.world_hits;
+        total.world_misses += counts.world_misses;
+        total.append_hits += counts.append_hits;
+        total.append_misses += counts.append_misses;
+    }
+    println!("evaluation memo counts (cycles={allow_append_cycles}): {total:?}");
+    // The memo only runs in IK final refreshes, and the small random rigs
+    // change most of their poses, so hits are a minority. Thousands of hits
+    // still prove the compared runs exercised cached outputs.
+    assert!(total.world_hits > 2_000, "world memo rarely hit: {total:?}");
+    assert!(
+        total.append_hits > 2_000,
+        "append memo rarely hit: {total:?}"
+    );
+}
+
+#[test]
+fn evaluation_memo_matches_recompute_bit_for_bit() {
+    assert_evaluation_memo_seeds(0..300, false);
+}
+
+#[test]
+fn evaluation_memo_matches_recompute_with_cyclic_appends() {
+    // Seed 1138 drives the retained IK history to a non-normalized quaternion
+    // on frame 15 with the memo enabled or disabled, which `debug-glam-assert`
+    // rejects in `solve_ik_solver`; that pre-existing CCD issue is unrelated.
+    assert_evaluation_memo_seeds((1000..1300).filter(|&seed| seed != 1138), true);
 }

@@ -83,7 +83,7 @@ Format support overview. "Loading" means parsing a file into structured data.
 
 ```toml
 [dependencies]
-mmd-anim = "0.5.7"
+mmd-anim = "0.5.8"
 ```
 
 ## Native Hosts (C ABI)

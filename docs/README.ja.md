@@ -75,7 +75,7 @@ Rust API、C ABI、WASM wrapper を通じて、他のホストや製品にも同
 
 ```toml
 [dependencies]
-mmd-anim = "0.5.7"
+mmd-anim = "0.5.8"
 ```
 
 ## ネイティブ (C ABI) から使う

@@ -9,7 +9,7 @@ mod host_rig;
 mod ik;
 mod morph;
 mod morph_overrides;
-pub use morph_overrides::MorphOverrideError;
+pub use morph_overrides::{BoneDelta, MorphOverrideError, PoseLayerError};
 mod physics;
 mod world;
 

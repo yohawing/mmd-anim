@@ -22,6 +22,7 @@ use wasm_bindgen::prelude::*;
 
 mod host_rig;
 mod morph_overrides;
+mod pose_layer;
 pub use host_rig::WasmMmdHostRig;
 
 pub const WASM_WRAPPER_VERSION: u32 = 2;
@@ -1088,6 +1089,7 @@ pub struct WasmMmdRuntimeInstance {
     skinning_matrices_cache: Vec<f32>,
     morph_weights_cache: Vec<f32>,
     ik_enabled_cache: Vec<u8>,
+    layer: pose_layer::LayerScratch,
 }
 
 impl WasmMmdRuntimeInstance {
@@ -1433,6 +1435,7 @@ impl WasmMmdRuntimeInstance {
             skinning_matrices_cache: Vec::new(),
             morph_weights_cache: Vec::new(),
             ik_enabled_cache: Vec::new(),
+            layer: Default::default(),
         };
         instance.refresh_caches();
         instance
@@ -1452,6 +1455,7 @@ impl WasmMmdRuntimeInstance {
             skinning_matrices_cache: Vec::new(),
             morph_weights_cache: Vec::new(),
             ik_enabled_cache: Vec::new(),
+            layer: Default::default(),
         };
         instance.refresh_caches();
         instance
@@ -1467,6 +1471,7 @@ impl WasmMmdRuntimeInstance {
             skinning_matrices_cache: Vec::new(),
             morph_weights_cache: Vec::new(),
             ik_enabled_cache: Vec::new(),
+            layer: Default::default(),
         };
         instance.refresh_caches();
         instance

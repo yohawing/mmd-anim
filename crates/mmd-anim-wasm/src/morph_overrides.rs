@@ -1,7 +1,7 @@
 use super::{IkSolveOptions, WasmMmdClip, WasmMmdRuntimeInstance};
 use wasm_bindgen::prelude::*;
 
-fn ik_options(tolerance: Option<f32>, cap: u32) -> Result<IkSolveOptions, JsValue> {
+pub(super) fn ik_options(tolerance: Option<f32>, cap: u32) -> Result<IkSolveOptions, JsValue> {
     let tolerance = tolerance.unwrap_or_else(|| IkSolveOptions::default().tolerance);
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(JsValue::from_str(

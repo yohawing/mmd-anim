@@ -1,4 +1,4 @@
-use super::{IkSolveOptions, RuntimeInstance};
+use super::{ArmIk, IkSolveOptions, RuntimeInstance};
 use crate::{AnimationClip, MorphIndex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -32,6 +32,8 @@ pub enum PoseLayerError {
     Morph(#[from] MorphOverrideError),
     #[error("invalid bone index, translation or unit rotation at delta {0}")]
     InvalidDelta(usize),
+    #[error("invalid arm chain or parameters at index {0}")]
+    InvalidArm(usize),
 }
 
 impl RuntimeInstance {
@@ -51,7 +53,7 @@ impl RuntimeInstance {
         ik_enabled: bool,
     ) -> Result<(), MorphOverrideError> {
         self.validate_overrides(frame, indices, weights)?;
-        self.apply_layer(clip, frame, &[], indices, weights, options, ik_enabled);
+        self.apply_layer(clip, frame, &[], indices, weights, &[], options, ik_enabled);
         Ok(())
     }
 
@@ -69,6 +71,33 @@ impl RuntimeInstance {
         options: IkSolveOptions,
         ik_enabled: bool,
     ) -> Result<(), PoseLayerError> {
+        self.evaluate_with_arm_ik(
+            clip,
+            frame,
+            deltas,
+            indices,
+            weights,
+            &[],
+            options,
+            ik_enabled,
+        )
+    }
+
+    /// Apply arms in slice order after morph expansion and before append and MMD IK.
+    /// Each arm sees preceding corrections. ik_enabled controls only MMD IK.
+    /// All inputs are validated before changing the pose.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_arm_ik(
+        &mut self,
+        clip: Option<&AnimationClip>,
+        frame: f32,
+        deltas: &[BoneDelta],
+        indices: &[u32],
+        weights: &[f32],
+        arms: &[ArmIk],
+        options: IkSolveOptions,
+        ik_enabled: bool,
+    ) -> Result<(), PoseLayerError> {
         self.validate_overrides(frame, indices, weights)?;
         for (i, d) in deltas.iter().enumerate() {
             if d.bone.as_usize() >= self.pose.local_rotations().len()
@@ -78,7 +107,14 @@ impl RuntimeInstance {
                 return Err(PoseLayerError::InvalidDelta(i));
             }
         }
-        self.apply_layer(clip, frame, deltas, indices, weights, options, ik_enabled);
+        for (i, arm) in arms.iter().enumerate() {
+            if !arm.valid(&self.model) {
+                return Err(PoseLayerError::InvalidArm(i));
+            }
+        }
+        self.apply_layer(
+            clip, frame, deltas, indices, weights, arms, options, ik_enabled,
+        );
         Ok(())
     }
 
@@ -113,6 +149,7 @@ impl RuntimeInstance {
         deltas: &[BoneDelta],
         indices: &[u32],
         weights: &[f32],
+        arms: &[ArmIk],
         options: IkSolveOptions,
         ik_enabled: bool,
     ) {
@@ -135,6 +172,9 @@ impl RuntimeInstance {
             self.pose.set_morph_weight(MorphIndex(index), weight);
         }
         self.expand_morphs();
+        for arm in arms {
+            self.solve_arm(arm);
+        }
         if !ik_enabled {
             for index in 0..self.pose.ik_enabled().len() {
                 self.pose.set_ik_enabled(index, false);

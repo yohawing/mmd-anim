@@ -54,9 +54,9 @@ pub use reduce::{
     reduce_dense_pose_sequence, reduce_dense_pose_sequence_with_worker_count,
 };
 pub use runtime::{
-    BoneDelta, HostPoseError, HostPoseView, HostRigDefinition, HostRigError, HostRigEvaluation,
-    IkSolveOptions, IkSolverRuntimeStats, MorphOverrideError, PhysicsMode, PhysicsStepStats,
-    PhysicsTickConfig, PoseLayerError, RuntimeInstance,
+    ArmIk, ArmTarget, BoneDelta, HostPoseError, HostPoseView, HostRigDefinition, HostRigError,
+    HostRigEvaluation, IkSolveOptions, IkSolverRuntimeStats, MorphOverrideError, PhysicsMode,
+    PhysicsStepStats, PhysicsTickConfig, PoseLayerError, RuntimeInstance, WristMode,
 };
 
 #[cfg(test)]

@@ -5,6 +5,8 @@ use glam::{Quat, Vec3A};
 use crate::ik_primitive::ChainLinkState;
 use crate::{AnimationClip, ModelArena, PoseArena};
 
+mod arm;
+pub use arm::{ArmIk, ArmTarget, WristMode};
 mod host_rig;
 mod ik;
 mod morph;

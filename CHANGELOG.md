@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.9 - 2026-12-25
+
+### Added
+
+- Apply per-evaluation bone translations and local rotation deltas alongside
+  morph overrides without editing the source clip. Rust and WebAssembly
+  callers can start from a sampled clip or the rest pose.
+- Solve host-defined two-bone arm IK after morph expansion and before Append
+  and MMD IK. Targets support absolute positions and wrist offsets, optional
+  elbow hints, blending, and a choice of wrist orientation behavior.
+
+### Changed
+
+- Compile native Bullet sources in parallel using Cargo's job budget.
+
 ## 0.5.8 - 2026-12-10
 
 ### Changed

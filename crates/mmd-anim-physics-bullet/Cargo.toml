@@ -35,7 +35,7 @@ mmd-anim-runtime = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [build-dependencies]
-cc = "1.2"
+cc = { version = "1.2", features = ["parallel"] }
 
 [dev-dependencies]
 serde_json.workspace = true

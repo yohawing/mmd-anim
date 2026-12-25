@@ -99,10 +99,10 @@ impl RuntimeInstance {
         let (e, elbow) = self.arm_transform(a.elbow);
         let (w, wrist) = self.arm_transform(a.wrist);
         let goal = match a.target {
-            ArmTarget::Position(t) => t,
-            ArmTarget::Offset(t) => w + t,
+            ArmTarget::Position(t) => t.as_dvec3(),
+            ArmTarget::Offset(t) => w.as_dvec3() + t.as_dvec3(),
         };
-        if goal == w && a.elbow_hint.is_none() {
+        if goal == w.as_dvec3() && a.elbow_hint.is_none() {
             return;
         }
         let u = e - s;
@@ -112,7 +112,9 @@ impl RuntimeInstance {
             return;
         }
         let old = (w - s).try_normalize().unwrap_or(u / l);
-        let axis = (goal - s).try_normalize().unwrap_or(old);
+        // A finite f32 target can overflow when squared before reach clamping.
+        let reach = goal - s.as_dvec3();
+        let axis = reach.try_normalize().map(|v| v.as_vec3a()).unwrap_or(old);
         let project = |p: Vec3A, n: Vec3A| {
             let d = n.cross(p.cross(n));
             if d.length_squared() > 1e-10 * p.length_squared() {
@@ -134,7 +136,7 @@ impl RuntimeInstance {
             .elbow_hint
             .and_then(|p| project(p - s, axis))
             .unwrap_or_else(|| swing(old, axis, bend) * bend);
-        let distance = (goal - s).length().clamp((l - r).abs(), l + r);
+        let distance = (reach.length() as f32).clamp((l - r).abs(), l + r);
         let along = if distance == 0.0 {
             0.0
         } else if distance >= l + r {

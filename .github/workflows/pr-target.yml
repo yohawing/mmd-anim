@@ -1,7 +1,8 @@
 name: PR target policy
 
 "on":
-  pull_request_target:
+  # PRs can edit this workflow. Independently verify the head repo and branch before merging.
+  pull_request:
     types:
       - opened
       - reopened

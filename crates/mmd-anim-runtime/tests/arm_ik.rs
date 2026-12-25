@@ -283,3 +283,25 @@ fn rotating_intermediate_bone_keeps_straight_arm_bend_continuous() {
         previous = Some(elbow);
     }
 }
+
+#[test]
+fn distant_finite_targets_preserve_direction_when_clamped() {
+    let mut r = fixture();
+    for target in [
+        ArmTarget::Position(Vec3A::Y * 1e20),
+        ArmTarget::Offset(Vec3A::Y * 1e20),
+    ] {
+        r.evaluate_with_arm_ik(
+            None,
+            0.,
+            &[],
+            &[],
+            &[],
+            &[ArmIk { target, ..arm() }],
+            Default::default(),
+            true,
+        )
+        .unwrap();
+        assert!(pos(&r, 5).distance(Vec3A::Y * 3.) < 1e-5);
+    }
+}

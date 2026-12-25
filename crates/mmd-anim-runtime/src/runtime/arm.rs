@@ -121,7 +121,15 @@ impl RuntimeInstance {
                 None
             }
         };
-        let bend = project(u, old).unwrap_or_else(|| old.any_orthonormal_vector());
+        // A straight arm has no bend plane. Anchor it to the upper arm so
+        // crossing a model-space coordinate plane cannot flip the elbow.
+        let bend = project(u, old).unwrap_or_else(|| {
+            let rest = self.model.rest_world_position(a.elbow)
+                - self.model.rest_world_position(a.upper_arm);
+            let rest_axis = rest.try_normalize().unwrap_or(Vec3A::X);
+            let reference = upper * rest_axis.any_orthonormal_vector();
+            swing(upper * rest_axis, old, reference) * reference
+        });
         let pole = a
             .elbow_hint
             .and_then(|p| project(p - s, axis))

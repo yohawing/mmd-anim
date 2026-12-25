@@ -223,3 +223,63 @@ fn nearly_opposite_oblique_target() {
         .unwrap();
     assert!(pos(&r, 2).distance(target * 2.) < 1e-5);
 }
+
+#[test]
+fn straight_arm_bend_stays_on_one_side_across_zero_yaw() {
+    let mut r = fixture();
+    let a = ArmIk {
+        target: ArmTarget::Position(Vec3A::Y + Vec3A::X),
+        ..arm()
+    };
+    let mut previous = None::<Vec3A>;
+    for yaw in [-0.001, 0.0, 0.001] {
+        let delta = BoneDelta {
+            bone: B(1),
+            translation: Vec3A::ZERO,
+            local_rotation: Quat::from_rotation_y(yaw),
+        };
+        r.evaluate_with_arm_ik(None, 0., &[delta], &[], &[], &[a], Default::default(), true)
+            .unwrap();
+        let elbow = pos(&r, 3);
+        if let Some(last) = previous {
+            assert!(elbow.distance(last) < 0.01);
+        }
+        previous = Some(elbow);
+    }
+}
+
+#[test]
+fn rotating_intermediate_bone_keeps_straight_arm_bend_continuous() {
+    let mut r = RuntimeInstance::new(
+        ModelArena::new(vec![
+            BoneInit::new(None, Vec3A::ZERO),
+            BoneInit::new(Some(B(0)), Vec3A::ZERO),
+            BoneInit::new(Some(B(1)), Vec3A::Y),
+            BoneInit::new(Some(B(2)), Vec3A::Y),
+        ])
+        .unwrap()
+        .into(),
+    );
+    let a = ArmIk {
+        upper_arm: B(0),
+        elbow: B(2),
+        wrist: B(3),
+        target: ArmTarget::Position(Vec3A::Y),
+        ..arm()
+    };
+    let mut previous = None::<Vec3A>;
+    for angle in [0.8999_f32.acos(), 0.9001_f32.acos()] {
+        let delta = BoneDelta {
+            bone: B(1),
+            translation: Vec3A::ZERO,
+            local_rotation: Quat::from_rotation_x(angle),
+        };
+        r.evaluate_with_arm_ik(None, 0., &[delta], &[], &[], &[a], Default::default(), true)
+            .unwrap();
+        let elbow = pos(&r, 2);
+        if let Some(last) = previous {
+            assert!(elbow.distance(last) < 0.01);
+        }
+        previous = Some(elbow);
+    }
+}

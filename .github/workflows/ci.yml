@@ -46,8 +46,12 @@ jobs:
       - name: Test MMDDumper Python runner
         run: python -m pytest tools/mmd-oracle-runner
 
-  checks:
-    name: Workspace checks
+  workspace:
+    name: Workspace ${{ matrix.task }}
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [lint, tests]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -57,27 +61,45 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup component add rustfmt clippy
+
+      - name: Install lint tools
+        if: matrix.task == 'lint'
+        run: rustup component add rustfmt clippy
 
       - name: Check formatting
+        if: matrix.task == 'lint'
         run: cargo fmt --all -- --check
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          key: ${{ matrix.task }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' }}
 
       - name: Run clippy
+        if: matrix.task == 'lint'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run tests
+        if: matrix.task == 'tests'
         run: cargo test --workspace
 
       - name: Check lightweight builds
+        if: matrix.task == 'tests'
         run: |
           cargo check -p mmd-anim-physics-bullet --no-default-features
           cargo test -p mmd-anim-cli -p mmd-anim-ffi --no-default-features
+
+  # Preserve the existing required check name even when a matrix leg fails.
+  checks:
+    name: Workspace checks
+    needs: workspace
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both workspace jobs
+        run: test "${{ needs.workspace.result }}" = success
 
   python-ffi:
     name: Python FFI (${{ matrix.os }})

@@ -5,11 +5,13 @@ use glam::{Quat, Vec3A};
 use crate::ik_primitive::ChainLinkState;
 use crate::{AnimationClip, ModelArena, PoseArena};
 
+mod arm;
+pub use arm::{ArmIk, ArmTarget, WristMode};
 mod host_rig;
 mod ik;
 mod morph;
 mod morph_overrides;
-pub use morph_overrides::MorphOverrideError;
+pub use morph_overrides::{BoneDelta, MorphOverrideError, PoseLayerError};
 mod physics;
 mod world;
 

@@ -1,3 +1,4 @@
+import strict from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -184,6 +185,47 @@ runtime.copyWorldMatrices(buf);
 assertClose(buf[12], 2.0, 1e-6, 'bone 0 world x after clip frame 30 = 2.0');
 assertClose(buf[28], 2.0, 1e-6, 'bone 1 world x after clip frame 30 = 2.0');
 assertClose(buf[29], 2.0, 1e-6, 'bone 1 world y after clip frame 30 = 2.0');
+
+console.log('\n7a. One-shot pose layer');
+{
+  const U = Uint32Array, F = Float32Array;
+  const rig = new wasm.WasmMmdModel(new Int32Array([-1, 0, 1]), new F([0,0,0, 1,0,0, 1,0,0]));
+  const r = new wasm.WasmMmdRuntimeInstance(rig, 1);
+  const empty = [new U(), new F(), new U(), new F(), new U(), new F(), undefined, 0, true];
+  r.evaluateClipFrame(clip, 30);
+  const baseline = r.worldMatrices();
+  const args = [new U([0]), new F([0,1,0, 0,0,0,1]),
+    new U([0,1,2, 3]), new F([-1,0,0, 1,2,0, 1]), new U([0]), new F([0.75]), undefined, 0, true];
+  for (let i = 0; i < 2; i++) {
+    r.evaluateClipFrameWithPoseLayer(clip, 30, ...args);
+    const world = r.worldMatrices();
+    assertClose(world[44], 2, 1e-5, 'offset from sampled wrist');
+    assertClose(world[45], 1, 1e-5, 'parent translation precedes arm');
+    assertClose(world[29], 1 + Math.sqrt(0.75), 1e-5, 'elbow points toward hint');
+    assertClose(world[32], 1, 1e-5, 'preserve wrist rotation');
+    strict.equal(r.morphWeights()[0], 0.75);
+  }
+  const before = r.worldMatrices();
+  for (const [index, value] of [[1,new F(6)], [2,new U(3)], [2,new U([0,1,2,8])],
+    [3,new F(6)], [3,new F([0,0,0,0,0,0,2])], [0,new U([99])], [5,new F([NaN])]]) {
+    const invalid = args.slice();
+    invalid[index] = value;
+    strict.throws(() => r.evaluateRestPoseWithPoseLayer(...invalid));
+    strict.deepEqual(r.worldMatrices(), before);
+    strict.equal(r.morphWeights()[0], 0.75);
+  }
+  r.evaluateClipFrameWithPoseLayer(clip, 30, ...empty);
+  strict.deepEqual(r.worldMatrices(), baseline);
+  strict.equal(r.morphWeights()[0], 0);
+  r.evaluateRestPoseWithPoseLayer(new U([0]), new F([0,0,0, 0,0,1,0]), ...empty.slice(2));
+  assertClose(r.worldMatrices()[44], -2, 1e-5, 'xyzw bone rotation');
+  r.evaluateRestPoseWithPoseLayer(new U(), new F(), new U([0,1,2,4]),
+    new F([0,2,0, 0,0,0, 1]), ...empty.slice(4));
+  assertClose(r.worldMatrices()[45], 2, 1e-5, 'absolute target');
+  assertClose(r.worldMatrices()[33], 1, 1e-5, 'wrist follows arm');
+  r.free();
+  rig.free();
+}
 
 console.log('\n7b. evaluateClipFrameBatch');
 assert(runtime.clipFrameBatchWorldMatrixF32Len(3) === 96, 'batch world matrix len for 3 frames === 96');
